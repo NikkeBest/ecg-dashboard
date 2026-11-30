@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from typing import List
 
-from fastapi import FastAPI, Depends, HTTPException, status, UploadFile, File, Form
+from fastapi import FastAPI, Depends, HTTPException, status, UploadFile, File, Form, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from jose import JWTError, jwt
@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import text
 
 from database import engine, Base, get_db
-from models import User, Recording, Prediction, DoctorPatient, RecordingShare, ClinicalNote, AIAnalysis, ChatMessage
+from models import User, Recording, Prediction, DoctorPatient, RecordingShare, ClinicalNote, AIAnalysis, ChatMessage, Device
 from schemas import (
     UserRegister, UserLogin, UserResponse, TokenResponse,
     ApprovalDecision, AssignmentCreate, RecordingCreate, RecordingResponse,
@@ -20,6 +20,8 @@ from schemas import (
 from auth import hash_password, verify_password, create_access_token, SECRET_KEY, ALGORITHM
 from pathlib import Path
 from uuid import uuid4
+import hashlib
+import secrets
 from fastapi.responses import FileResponse
 
 app = FastAPI(
@@ -803,3 +805,142 @@ def send_chat_message(
     db.commit()
     db.refresh(row)
     return row
+
+
+# ESP32 device integration.
+# The raw device token is returned only once during provisioning. The database
+# stores its SHA-256 hash in the existing devices.device_code column.
+@app.post("/admin/patients/{patient_id}/devices", status_code=201)
+def provision_patient_device(
+    patient_id: int,
+    device_name: str,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    patient = db.query(User).filter(
+        User.id == patient_id,
+        User.role == "patient",
+        User.is_active.is_(True),
+        User.approval_status == "approved",
+    ).first()
+    if patient is None:
+        raise HTTPException(status_code=404, detail="Approved active patient not found.")
+    clean_name = (device_name or "").strip()
+    if not clean_name or len(clean_name) > 100:
+        raise HTTPException(status_code=422, detail="Device name must contain 1 to 100 characters.")
+
+    raw_token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    device = Device(
+        patient_id=patient.id,
+        device_name=clean_name,
+        device_code=token_hash,
+        is_active=True,
+    )
+    db.add(device)
+    db.commit()
+    db.refresh(device)
+    return {
+        "device_id": device.id,
+        "patient_id": patient.id,
+        "device_name": device.device_name,
+        "device_token": raw_token,
+        "message": "Save this token securely. It will not be shown again.",
+    }
+
+
+@app.get("/devices/my")
+def list_my_devices(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    if current_user.role != "patient":
+        raise HTTPException(status_code=403, detail="Patient account required.")
+    devices = db.query(Device).filter(
+        Device.patient_id == current_user.id
+    ).order_by(Device.created_at.desc()).all()
+    return [
+        {
+            "id": item.id,
+            "device_name": item.device_name,
+            "is_active": bool(item.is_active),
+            "created_at": item.created_at,
+        }
+        for item in devices
+    ]
+
+
+@app.post("/device/recordings", status_code=201)
+def ingest_device_recording(
+    payload: DeviceECGIngest,
+    x_device_token: str = Header(..., alias="X-Device-Token"),
+    db: Session = Depends(get_db),
+):
+    token_hash = hashlib.sha256(x_device_token.encode("utf-8")).hexdigest()
+    device = db.query(Device).filter(
+        Device.device_code == token_hash,
+        Device.is_active.is_(True),
+    ).first()
+    if device is None:
+        raise HTTPException(status_code=401, detail="Invalid or inactive device token.")
+
+    patient = db.query(User).filter(
+        User.id == device.patient_id,
+        User.role == "patient",
+        User.is_active.is_(True),
+        User.approval_status == "approved",
+    ).first()
+    if patient is None:
+        raise HTTPException(status_code=403, detail="The device owner account is not active and approved.")
+
+    import numpy as np
+    signal = np.asarray(payload.samples, dtype=np.float32)
+    if signal.size > 36000:
+        raise HTTPException(status_code=413, detail="A single upload is limited to 36,000 samples.")
+    if not np.isfinite(signal).all():
+        raise HTTPException(status_code=422, detail="ECG samples must all be finite numbers.")
+
+    recording = Recording(
+        patient_id=patient.id,
+        device_id=device.id,
+        file_path=f"esp32_device_{device.id}",
+        sampling_rate=payload.sampling_rate,
+        started_at=payload.started_at or datetime.now(timezone.utc),
+    )
+    target = None
+    temp = None
+    try:
+        db.add(recording)
+        db.flush()
+        target = WAVEFORM_DIR / f"recording_{recording.id}_{uuid4().hex}.npz"
+        temp = target.with_suffix(".tmp")
+        with open(temp, "wb") as handle:
+            np.savez_compressed(
+                handle,
+                signal=signal,
+                sampling_rate=np.array([payload.sampling_rate], dtype=np.int32),
+            )
+        temp.replace(target)
+        recording.waveform_path = str(target)
+        recording.lead_name = payload.lead_name
+        recording.sample_count = int(signal.size)
+        db.commit()
+        db.refresh(recording)
+    except Exception:
+        db.rollback()
+        if temp and temp.exists():
+            temp.unlink(missing_ok=True)
+        if target and target.exists():
+            target.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail="The ECG recording could not be saved.")
+
+    return {
+        "recording_id": recording.id,
+        "patient_id": recording.patient_id,
+        "device_id": recording.device_id,
+        "sampling_rate": recording.sampling_rate,
+        "sample_count": recording.sample_count,
+        "lead_name": recording.lead_name,
+        "has_waveform": True,
+        "message": "ECG recording received successfully.",
+    }
