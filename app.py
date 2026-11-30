@@ -25,6 +25,7 @@ from api_client import (
     get_recording_predictions, share_recording, revoke_recording_share, get_recording_share_status,
     upload_recording_waveform, get_recording_waveform, get_recording_notes, create_recording_note,
     save_ai_analysis, get_ai_analyses, get_chat_messages, send_chat_message,
+    register_ecg_device, get_ecg_devices,
 )
 import requests
 import os
@@ -757,6 +758,48 @@ def main() -> None:
         except requests.RequestException as exc:
             detail = getattr(getattr(exc, "response", None), "text", "") or str(exc)
             st.error(f"Could not load assignment data: {detail}")
+
+        st.divider()
+        st.subheader("ESP32 ECG device registration")
+        st.caption("Register a device code against an approved patient before the simulator or ESP32 can upload ECG batches.")
+        try:
+            if st.button("Refresh device list", key="admin_refresh_ecg_devices"):
+                st.session_state["admin_ecg_devices"] = get_ecg_devices(st.session_state.get("auth_token", ""))
+            if "admin_ecg_devices" not in st.session_state:
+                st.session_state["admin_ecg_devices"] = get_ecg_devices(st.session_state.get("auth_token", ""))
+            devices = st.session_state.get("admin_ecg_devices", [])
+            if devices:
+                st.dataframe(pd.DataFrame(devices), width="stretch", hide_index=True)
+            approved_patients = [p for p in patients if p.get("approval_status") == "approved"]
+            if approved_patients:
+                patient_map = {
+                    f"{p['full_name']} — {p['email']} (ID {p['id']})": p["id"]
+                    for p in approved_patients
+                }
+                with st.form("admin_register_ecg_device_form"):
+                    selected_patient = st.selectbox("Device owner", list(patient_map))
+                    device_code = st.text_input("Unique device code", value="esp32-ecg-01")
+                    device_name = st.text_input("Device name", value="ESP32 ECG Monitor")
+                    submitted_device = st.form_submit_button("Register device", type="primary")
+                if submitted_device:
+                    try:
+                        created_device = register_ecg_device(
+                            st.session_state.get("auth_token", ""),
+                            patient_map[selected_patient],
+                            device_code.strip(),
+                            device_name.strip() or "ESP32 ECG Monitor",
+                        )
+                        st.success(f"Registered device {created_device['device_code']} for patient ID {created_device['patient_id']}.")
+                        st.session_state.pop("admin_ecg_devices", None)
+                        st.rerun()
+                    except requests.RequestException as exc:
+                        detail = getattr(getattr(exc, "response", None), "text", "") or str(exc)
+                        st.error(f"Device registration failed: {detail}")
+            else:
+                st.info("Approve a patient account before registering an ECG device.")
+        except requests.RequestException as exc:
+            detail = getattr(getattr(exc, "response", None), "text", "") or str(exc)
+            st.warning(f"Could not load ECG devices: {detail}")
         return
 
     # Doctor dashboard: only patient-shared recordings are returned by the API.
@@ -1012,6 +1055,76 @@ def main() -> None:
             st.error(f"Could not load your saved ECG recordings: {detail}")
         except Exception as exc:
             st.error(f"Could not load sharing options: {exc}")
+
+    if user_role == "patient":
+        st.divider()
+        st.subheader("ESP32 live ECG monitoring")
+        st.caption("This section displays batches received from your registered device. During development, use the Python simulator until the physical ESP32 is available.")
+        try:
+            device_recordings = [
+                item for item in get_recordings(st.session_state.get("auth_token", ""))
+                if item.get("device_id") is not None and item.get("has_waveform")
+            ]
+            if not device_recordings:
+                st.info("No ESP32 ECG batches have arrived yet. Ask the administrator to register your device, then run esp32_simulator.py.")
+            else:
+                device_recordings = sorted(
+                    device_recordings,
+                    key=lambda item: item.get("created_at") or "",
+                    reverse=True,
+                )
+                latest = device_recordings[0]
+                m1, m2, m3 = st.columns(3)
+                m1.metric("Latest device recording", f"#{latest['id']}")
+                m2.metric("Sampling rate", f"{latest.get('sampling_rate', 0)} Hz")
+                m3.metric("Samples received", f"{latest.get('sample_count') or 0:,}")
+                labels = {
+                    f"Recording #{item['id']} · {item.get('created_at') or 'Date unavailable'} · {item.get('sample_count') or 0} samples": item
+                    for item in device_recordings[:30]
+                }
+                selected_device_label = st.selectbox(
+                    "Select an ESP32 recording batch",
+                    list(labels),
+                    key="patient_esp32_recording_choice",
+                )
+                selected_device_recording = labels[selected_device_label]
+                if st.button("Load ECG waveform", key="patient_load_esp32_waveform"):
+                    try:
+                        import io
+                        raw_waveform = get_recording_waveform(
+                            st.session_state.get("auth_token", ""),
+                            int(selected_device_recording["id"]),
+                        )
+                        with np.load(io.BytesIO(raw_waveform), allow_pickle=False) as archive:
+                            device_signal = np.asarray(archive["signal"], dtype=np.float32)
+                            device_fs = int(np.asarray(archive["sampling_rate"]).reshape(-1)[0])
+                        max_points = min(len(device_signal), device_fs * 30)
+                        waveform_df = pd.DataFrame({
+                            "Time (s)": np.arange(max_points) / device_fs,
+                            "Amplitude": device_signal[:max_points],
+                        })
+                        st.session_state["patient_esp32_loaded_waveform"] = {
+                            "recording_id": int(selected_device_recording["id"]),
+                            "frame": waveform_df,
+                            "sampling_rate": device_fs,
+                            "sample_count": len(device_signal),
+                        }
+                    except Exception as exc:
+                        st.error(f"Could not load ESP32 waveform: {exc}")
+                loaded = st.session_state.get("patient_esp32_loaded_waveform")
+                if loaded and loaded.get("recording_id") == int(selected_device_recording["id"]):
+                    st.caption(
+                        f"Showing {len(loaded['frame']):,} samples · "
+                        f"{loaded['sampling_rate']} Hz · first 30 seconds maximum"
+                    )
+                    st.plotly_chart(
+                        px.line(loaded["frame"], x="Time (s)", y="Amplitude", title="Received ECG waveform"),
+                        width="stretch",
+                    )
+                st.caption("The current simulator produces synthetic ECG-shaped test signals. Do not interpret them as real clinical measurements.")
+        except requests.RequestException as exc:
+            detail = getattr(getattr(exc, "response", None), "text", "") or str(exc)
+            st.warning(f"Could not load device ECG recordings: {detail}")
 
     if user_role == "patient":
         st.divider()
