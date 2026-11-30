@@ -1,7 +1,15 @@
+import os
+import hmac
+import io
 from datetime import datetime, timezone
-from typing import List
+from typing import List, Optional
+from urllib.parse import quote
 
-from fastapi import FastAPI, Depends, HTTPException, status, UploadFile, File, Form
+import numpy as np
+import requests
+from fastapi import FastAPI, Depends, HTTPException, status, UploadFile, File, Form, Header
+from fastapi.responses import FileResponse, Response
+from pydantic import BaseModel, Field
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from jose import JWTError, jwt
@@ -9,7 +17,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import text
 
 from database import engine, Base, get_db
-from models import User, Recording, Prediction, DoctorPatient, RecordingShare, ClinicalNote, AIAnalysis, ChatMessage
+from models import User, Device, Recording, Prediction, DoctorPatient, RecordingShare, ClinicalNote, AIAnalysis, ChatMessage
 from schemas import (
     UserRegister, UserLogin, UserResponse, TokenResponse,
     ApprovalDecision, AssignmentCreate, RecordingCreate, RecordingResponse,
@@ -20,7 +28,6 @@ from schemas import (
 from auth import hash_password, verify_password, create_access_token, SECRET_KEY, ALGORITHM
 from pathlib import Path
 from uuid import uuid4
-from fastapi.responses import FileResponse
 
 app = FastAPI(
     title="ECG Monitoring System",
@@ -419,7 +426,212 @@ def get_recording_share_status(
 # Server-side storage for normalized ECG waveform arrays.
 WAVEFORM_DIR = Path(__file__).resolve().parent / "ecg_waveforms"
 WAVEFORM_DIR.mkdir(parents=True, exist_ok=True)
+
 MAX_WAVEFORM_BYTES = 50 * 1024 * 1024
+
+
+def _serialize_waveform(signal: np.ndarray, sampling_rate: int) -> bytes:
+    buffer = io.BytesIO()
+    np.savez_compressed(
+        buffer,
+        signal=np.asarray(signal, dtype=np.float32).reshape(-1),
+        sampling_rate=np.array([int(sampling_rate)], dtype=np.int32),
+    )
+    return buffer.getvalue()
+
+
+def _store_waveform(recording_id: int, signal: np.ndarray, sampling_rate: int) -> str:
+    """Persist to Supabase Storage when configured; local storage is a dev fallback."""
+    raw = _serialize_waveform(signal, sampling_rate)
+    supabase_url = os.getenv("SUPABASE_URL", "").rstrip("/")
+    service_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
+    bucket = os.getenv("SUPABASE_ECG_BUCKET", "ecg-waveforms")
+    object_path = f"recordings/{recording_id}.npz"
+
+    if supabase_url and service_key:
+        url = f"{supabase_url}/storage/v1/object/{quote(bucket, safe='')}/{quote(object_path, safe='/')}"
+        response = requests.post(
+            url,
+            headers={
+                "apikey": service_key,
+                "Authorization": f"Bearer {service_key}",
+                "Content-Type": "application/octet-stream",
+                "x-upsert": "true",
+            },
+            data=raw,
+            timeout=30,
+        )
+        if response.status_code not in (200, 201):
+            raise RuntimeError(f"Supabase Storage upload failed ({response.status_code}): {response.text[:300]}")
+        return f"supabase://{bucket}/{object_path}"
+
+    target = WAVEFORM_DIR / f"recording_{recording_id}_{uuid4().hex}.npz"
+    temp = target.with_suffix(".tmp")
+    temp.write_bytes(raw)
+    temp.replace(target)
+    return str(target)
+
+
+def _read_stored_waveform(stored_path: str) -> bytes:
+    if stored_path.startswith("supabase://"):
+        bucket_and_path = stored_path[len("supabase://"):]
+        bucket, _, object_path = bucket_and_path.partition("/")
+        if not bucket or not object_path:
+            raise FileNotFoundError("Invalid Supabase Storage reference.")
+        supabase_url = os.getenv("SUPABASE_URL", "").rstrip("/")
+        service_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
+        if not supabase_url or not service_key:
+            raise FileNotFoundError("Supabase Storage credentials are not configured.")
+        url = (
+            f"{supabase_url}/storage/v1/object/authenticated/"
+            f"{quote(bucket, safe='')}/{quote(object_path, safe='/')}"
+        )
+        response = requests.get(
+            url,
+            headers={"apikey": service_key, "Authorization": f"Bearer {service_key}"},
+            timeout=30,
+        )
+        if response.status_code != 200:
+            raise FileNotFoundError(f"Supabase Storage download failed ({response.status_code}).")
+        return response.content
+
+    path = Path(stored_path).resolve()
+    if WAVEFORM_DIR.resolve() not in path.parents or not path.is_file():
+        raise FileNotFoundError("Stored waveform file is unavailable.")
+    return path.read_bytes()
+
+
+class DeviceRegistration(BaseModel):
+    patient_id: int = Field(gt=0)
+    device_code: str = Field(min_length=3, max_length=100)
+    device_name: str = Field(default="ESP32 ECG Monitor", min_length=1, max_length=100)
+
+
+class ECGDeviceBatch(BaseModel):
+    device_code: str = Field(min_length=3, max_length=100)
+    sampling_rate: int = Field(default=360, ge=50, le=1000)
+    samples: List[float] = Field(min_length=360, max_length=18000)
+    started_at: Optional[datetime] = None
+    lead_name: str = Field(default="AD8232 Lead I", max_length=100)
+
+
+@app.post("/admin/devices", status_code=201)
+def register_ecg_device(
+    device_data: DeviceRegistration,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    patient = db.query(User).filter(
+        User.id == device_data.patient_id,
+        User.role == "patient",
+        User.is_active.is_(True),
+        User.approval_status == "approved",
+    ).first()
+    if patient is None:
+        raise HTTPException(status_code=404, detail="Approved active patient not found.")
+    if db.query(Device).filter(Device.device_code == device_data.device_code).first():
+        raise HTTPException(status_code=409, detail="Device code is already registered.")
+    device = Device(
+        patient_id=patient.id,
+        device_code=device_data.device_code,
+        device_name=device_data.device_name,
+        is_active=True,
+    )
+    db.add(device)
+    db.commit()
+    db.refresh(device)
+    return {
+        "id": device.id,
+        "patient_id": device.patient_id,
+        "device_code": device.device_code,
+        "device_name": device.device_name,
+        "is_active": device.is_active,
+    }
+
+
+@app.get("/admin/devices")
+def list_ecg_devices(
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    rows = db.query(Device).order_by(Device.created_at.desc()).all()
+    return [
+        {
+            "id": row.id,
+            "patient_id": row.patient_id,
+            "device_code": row.device_code,
+            "device_name": row.device_name,
+            "is_active": row.is_active,
+            "created_at": row.created_at,
+        }
+        for row in rows
+    ]
+
+
+@app.post("/devices/ecg/ingest", status_code=201)
+def ingest_device_ecg(
+    batch: ECGDeviceBatch,
+    x_device_key: str = Header(default="", alias="X-Device-Key"),
+    db: Session = Depends(get_db),
+):
+    """Receive one bounded ECG batch from a registered ESP32 or the simulator."""
+    expected_key = os.getenv("ECG_DEVICE_API_KEY", "")
+    if not expected_key:
+        raise HTTPException(status_code=503, detail="ECG device ingestion is not configured on the server.")
+    if not hmac.compare_digest(x_device_key, expected_key):
+        raise HTTPException(status_code=401, detail="Invalid device API key.")
+
+    device = db.query(Device).filter(
+        Device.device_code == batch.device_code,
+        Device.is_active.is_(True),
+    ).first()
+    if device is None:
+        raise HTTPException(status_code=404, detail="Active ECG device was not found.")
+
+    patient = db.query(User).filter(
+        User.id == device.patient_id,
+        User.role == "patient",
+        User.is_active.is_(True),
+        User.approval_status == "approved",
+    ).first()
+    if patient is None:
+        raise HTTPException(status_code=409, detail="The device owner is not an approved active patient.")
+
+    signal = np.asarray(batch.samples, dtype=np.float32).reshape(-1)
+    if signal.size < 360 or not np.isfinite(signal).all():
+        raise HTTPException(status_code=422, detail="ECG samples must contain at least 360 finite values.")
+
+    recording = Recording(
+        patient_id=patient.id,
+        device_id=device.id,
+        file_path=f"esp32_{device.device_code}",
+        sampling_rate=batch.sampling_rate,
+        started_at=batch.started_at or datetime.now(timezone.utc),
+        lead_name=batch.lead_name,
+        sample_count=int(signal.size),
+    )
+    try:
+        db.add(recording)
+        db.flush()
+        recording.waveform_path = _store_waveform(recording.id, signal, batch.sampling_rate)
+        db.commit()
+        db.refresh(recording)
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"Could not save ECG batch: {str(exc)[:300]}")
+
+    return {
+        "message": "ECG batch saved successfully.",
+        "recording_id": recording.id,
+        "patient_id": patient.id,
+        "device_id": device.id,
+        "sampling_rate": recording.sampling_rate,
+        "sample_count": recording.sample_count,
+        "duration_seconds": round(recording.sample_count / recording.sampling_rate, 2),
+        "has_waveform": True,
+    }
+
+
 
 
 @app.put("/recordings/{recording_id}/waveform", response_model=WaveformMetadataResponse)
@@ -493,10 +705,15 @@ def get_recording_waveform(
         raise HTTPException(status_code=404, detail="Recording not found.")
     if not recording.waveform_path:
         raise HTTPException(status_code=404, detail="No waveform has been stored for this recording.")
-    path = Path(recording.waveform_path).resolve()
-    if WAVEFORM_DIR.resolve() not in path.parents or not path.is_file():
-        raise HTTPException(status_code=404, detail="Stored waveform file is unavailable.")
-    return FileResponse(path, media_type="application/octet-stream", filename=f"recording_{recording_id}.npz")
+    try:
+        raw = _read_stored_waveform(recording.waveform_path)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    return Response(
+        content=raw,
+        media_type="application/octet-stream",
+        headers={"Content-Disposition": f'attachment; filename="recording_{recording_id}.npz"'},
+    )
 
 
 @app.get("/recordings/{recording_id}/waveform/metadata", response_model=WaveformMetadataResponse)
@@ -513,7 +730,7 @@ def get_recording_waveform_metadata(
         "lead_name": recording.lead_name,
         "sampling_rate": recording.sampling_rate,
         "sample_count": recording.sample_count or 0,
-        "has_waveform": bool(recording.waveform_path and Path(recording.waveform_path).is_file()),
+        "has_waveform": bool(recording.waveform_path and (recording.waveform_path.startswith("supabase://") or Path(recording.waveform_path).is_file())),
     }
 
 
