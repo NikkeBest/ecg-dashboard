@@ -34,7 +34,7 @@ const int ECG_PIN = 34;
 const int LO_PLUS_PIN = 25;
 const int LO_MINUS_PIN = 26;
 const int SAMPLE_RATE_HZ = 360;
-const int BATCH_SECONDS = 2;
+const int BATCH_SECONDS = 10;
 const int SAMPLE_COUNT = SAMPLE_RATE_HZ * BATCH_SECONDS;
 
 float samples[SAMPLE_COUNT];
@@ -85,7 +85,7 @@ bool sendBatch() {
     return false;
   }
 
-  DynamicJsonDocument doc(50000);
+  DynamicJsonDocument doc(120000);
   doc["device_code"] = DEVICE_CODE;
   doc["sampling_rate"] = SAMPLE_RATE_HZ;
   doc["lead_name"] = "AD8232 Lead I";
