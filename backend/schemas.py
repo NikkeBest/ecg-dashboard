@@ -41,6 +41,13 @@ class PredictionCreate(BaseModel):
     heartbeat_time: Optional[float] = Field(default=None, ge=0)
 
 
+class DeviceECGIngest(BaseModel):
+    samples: List[float] = Field(min_length=2, max_length=36000)
+    sampling_rate: int = Field(default=360, ge=50, le=1000)
+    started_at: Optional[datetime] = None
+    lead_name: str = Field(default="Lead II", min_length=1, max_length=100)
+
+
 class RecordingCreate(BaseModel):
     file_name: str = Field(min_length=1, max_length=255)
     sampling_rate: int = Field(default=360, gt=0)
