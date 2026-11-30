@@ -224,3 +224,31 @@ def send_chat_message(token: str, patient_id: int, message_text: str, recording_
     )
     response.raise_for_status()
     return response.json()
+
+
+
+def register_ecg_device(token: str, patient_id: int, device_code: str, device_name: str = "ESP32 ECG Monitor") -> dict:
+    """Register an ESP32 device for an approved patient (admin only)."""
+    response = requests.post(
+        f"{API_URL}/admin/devices",
+        json={
+            "patient_id": int(patient_id),
+            "device_code": device_code,
+            "device_name": device_name,
+        },
+        headers=_headers(token),
+        timeout=TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def get_ecg_devices(token: str) -> list[dict]:
+    """List registered ESP32 devices (admin only)."""
+    response = requests.get(
+        f"{API_URL}/admin/devices",
+        headers=_headers(token),
+        timeout=TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+    return response.json()
