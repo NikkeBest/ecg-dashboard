@@ -714,6 +714,7 @@ def main() -> None:
         st.divider()
         st.subheader("Patient–Doctor Assignment")
         st.caption("Each patient can have one assigned doctor. Reassigning replaces the previous doctor.")
+        patients = []
         try:
             pr = requests.get(f"{api_url}/admin/users", params={"role": "patient"}, headers=headers, timeout=15)
             pr.raise_for_status()
