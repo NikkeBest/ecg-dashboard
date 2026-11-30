@@ -849,6 +849,28 @@ def provision_patient_device(
     }
 
 
+@app.post("/admin/devices/{device_id}/rotate-token")
+def rotate_device_token(
+    device_id: int,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    device = db.query(Device).filter(Device.id == device_id).first()
+    if device is None:
+        raise HTTPException(status_code=404, detail="Device not found.")
+    raw_token = secrets.token_urlsafe(32)
+    device.device_code = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    device.is_active = True
+    db.commit()
+    return {
+        "device_id": device.id,
+        "patient_id": device.patient_id,
+        "device_name": device.device_name,
+        "device_token": raw_token,
+        "message": "Previous token revoked. Save this new token securely; it will not be shown again.",
+    }
+
+
 @app.get("/devices/my")
 def list_my_devices(
     db: Session = Depends(get_db),
