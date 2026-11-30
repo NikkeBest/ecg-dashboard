@@ -1109,6 +1109,7 @@ def main() -> None:
                             "frame": waveform_df,
                             "sampling_rate": device_fs,
                             "sample_count": len(device_signal),
+                            "signal": device_signal.copy(),
                         }
                     except Exception as exc:
                         st.error(f"Could not load ESP32 waveform: {exc}")
@@ -1122,6 +1123,60 @@ def main() -> None:
                         px.line(loaded["frame"], x="Time (s)", y="Amplitude", title="Received ECG waveform"),
                         width="stretch",
                     )
+                    st.warning("Experimental research output only. The CNN was trained on MIT-BIH data; AD8232 preprocessing and model performance on this hardware signal have not yet been validated. Synthetic simulator results are not meaningful clinical predictions.")
+                    if st.button("Run experimental CNN classification", key=f"patient_esp32_cnn_{loaded['recording_id']}"):
+                        try:
+                            with st.spinner("Detecting beats and running the CNN…"):
+                                model_signal = np.asarray(loaded["signal"], dtype=np.float32)
+                                model_fs = int(loaded["sampling_rate"])
+                                if model_fs != TRAINING_FS:
+                                    ratio = Fraction(TRAINING_FS / model_fs).limit_denominator(10000)
+                                    model_signal = resample_poly(model_signal, ratio.numerator, ratio.denominator).astype(np.float32)
+                                detected, detector_name, detector_note = detect_r_peaks(model_signal, TRAINING_FS)
+                                beat_X, beat_centers, _, excluded = extract_beat_windows(model_signal, detected)
+                                if len(beat_X) == 0:
+                                    raise ValueError("No complete 187-sample heartbeat windows were found. Try a longer recording.")
+                                live_model = load_model(str(MODEL_PATH))
+                                probabilities = np.asarray(live_model.predict(beat_X, verbose=0))
+                                if probabilities.shape != (len(beat_X), 5) or not np.isfinite(probabilities).all():
+                                    raise ValueError(f"Unexpected CNN output shape or invalid values: {probabilities.shape}")
+                                class_ids = probabilities.argmax(axis=1)
+                                live_results = pd.DataFrame({
+                                    "Beat": np.arange(1, len(class_ids) + 1),
+                                    "Time (s)": beat_centers / TRAINING_FS,
+                                    "Class": [CLASS_NAMES[int(value)] for value in class_ids],
+                                    "Confidence": probabilities.max(axis=1),
+                                })
+                                st.session_state["patient_esp32_cnn_results"] = {
+                                    "recording_id": loaded["recording_id"],
+                                    "results": live_results.to_dict("records"),
+                                    "detector": detector_name,
+                                    "detector_note": detector_note,
+                                    "detected_count": len(detected),
+                                    "excluded": excluded,
+                                }
+                        except Exception as exc:
+                            st.error(f"CNN classification could not be completed: {exc}")
+                    live_result = st.session_state.get("patient_esp32_cnn_results")
+                    if live_result and live_result.get("recording_id") == loaded["recording_id"]:
+                        st.caption(
+                            f"Detector: {live_result['detector']} · "
+                            f"Detected peaks: {live_result['detected_count']} · "
+                            f"Excluded windows: {live_result['excluded']}"
+                        )
+                        if live_result.get("detector_note") and live_result["detector"] != "WFDB XQRS":
+                            st.info(live_result["detector_note"])
+                        live_frame = pd.DataFrame(live_result["results"])
+                        st.dataframe(live_frame, width="stretch", hide_index=True)
+                        live_counts = live_frame["Class"].value_counts().reindex(["N", "S", "V", "F", "Q"], fill_value=0)
+                        st.plotly_chart(
+                            px.bar(
+                                pd.DataFrame({"Class": live_counts.index, "Beats": live_counts.values}),
+                                x="Class", y="Beats", color="Class",
+                                title="Experimental CNN output distribution",
+                            ),
+                            width="stretch",
+                        )
                 st.caption("The current simulator produces synthetic ECG-shaped test signals. Do not interpret them as real clinical measurements.")
         except requests.RequestException as exc:
             detail = getattr(getattr(exc, "response", None), "text", "") or str(exc)
