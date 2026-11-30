@@ -15,7 +15,7 @@ from schemas import (
     ApprovalDecision, AssignmentCreate, RecordingCreate, RecordingResponse,
     RecordingDetailResponse, PredictionResponse, RecordingShareResponse,
     ClinicalNoteCreate, ClinicalNoteResponse, WaveformMetadataResponse, AIAnalysisCreate, AIAnalysisResponse,
-    ChatMessageCreate, ChatMessageResponse,
+    ChatMessageCreate, ChatMessageResponse, DeviceECGIngest,
 )
 from auth import hash_password, verify_password, create_access_token, SECRET_KEY, ALGORITHM
 from pathlib import Path
