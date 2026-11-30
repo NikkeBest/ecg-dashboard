@@ -858,7 +858,7 @@ def list_recordings(
             "sampling_rate": row.sampling_rate,
             "started_at": row.started_at,
             "created_at": row.created_at,
-            "has_waveform": bool(row.waveform_path and Path(row.waveform_path).is_file()),
+            "has_waveform": bool(row.waveform_path and (row.waveform_path.startswith("supabase://") or Path(row.waveform_path).is_file())),
             "lead_name": row.lead_name,
             "sample_count": row.sample_count,
         }
