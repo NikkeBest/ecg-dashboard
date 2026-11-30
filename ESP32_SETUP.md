@@ -46,7 +46,7 @@ The simulator sends 10-second synthetic ECG-shaped batches. It creates test reco
 
 Log in as the patient who owns the device. Open **ESP32 live ECG monitoring**, choose a received batch, and select **Load ECG waveform**.
 
-The dashboard shows the stored waveform. The current simulator is for testing transport, storage and display only; it does not run the CNN or create beat predictions.
+The dashboard shows the stored waveform. You can also run the optional experimental CNN classification on a selected batch. This uses the existing R-peak detector and 187-sample preprocessing, but AD8232 signal quality and CNN performance on hardware have not been validated. Simulator classifications are only a software smoke test, not meaningful ECG predictions.
 
 ## 5. ESP32 firmware
 
@@ -57,7 +57,7 @@ Firmware starter: `esp32/esp32_ecg.ino`.
 - Add the trusted root CA certificate for the HTTPS service in `ROOT_CA`. The firmware intentionally validates TLS; do not disable certificate verification for real patient data.
 - Upload and verify the sampling and lead-off wiring when the hardware is available.
 
-The current firmware sends 2-second batches at 360 Hz. It sends raw ADC readings. Hardware testing is still required to verify the actual sampling interval, signal quality, electrode placement, and the correct preprocessing before CNN inference.
+The current firmware sends 10-second batches at 360 Hz. It sends raw ADC readings. Hardware testing is still required to verify the actual sampling interval, signal quality, electrode placement, and the correct preprocessing before CNN inference.
 
 ## Important limitations
 
