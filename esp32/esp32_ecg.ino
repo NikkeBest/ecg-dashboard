@@ -89,7 +89,6 @@ bool sendBatch() {
   doc["device_code"] = DEVICE_CODE;
   doc["sampling_rate"] = SAMPLE_RATE_HZ;
   doc["lead_name"] = "AD8232 Lead I";
-  doc["started_at"] = ""; // Backend assigns receive time when omitted.
   JsonArray values = doc.createNestedArray("samples");
   for (int i = 0; i < SAMPLE_COUNT; i++) values.add(samples[i]);
 
