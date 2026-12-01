@@ -12,13 +12,14 @@ are available.
 3. The device (or simulator) posts sample batches to `POST /device/recordings`
    using the `X-Device-Token` header.
 4. The backend validates the device and patient, creates a row in the existing
-   `recordings` table, and saves a compressed NPZ waveform using the existing
-   waveform-file workflow.
+   `recordings` table, and uploads a compressed NPZ waveform to the private Supabase Storage
+   bucket. The recording row stores the bucket object path.
 5. The patient can access the recording through the existing recordings API and
    dashboard workflow.
 
-No new database table or Supabase API key is required. The existing
-`DATABASE_URL` connection is used.
+No new database table is required. The existing `DATABASE_URL` connection
+continues to store recording metadata. Supabase Storage stores the waveform
+binary separately.
 
 ## Provision a test device
 
@@ -73,14 +74,21 @@ The API accepts 2–36,000 finite samples per request and sampling rates from
 For longer recordings, a future implementation should add a start/chunk/finalize
 session protocol rather than creating a separate recording for every chunk.
 
-## Important deployment note
+## Supabase Storage configuration
 
-The current waveform implementation writes NPZ files to the backend's local
-`backend/ecg_waveforms/` directory. On hosting platforms with ephemeral
-filesystems, recordings can disappear after a restart or redeploy unless a
-persistent disk is configured. This integration intentionally reuses the
-existing storage design; persistent waveform storage should be addressed before
-relying on long-term production recordings.
+Create a **private** Storage bucket named `ecg-waveforms` in Supabase. Add these
+environment variables to the Render backend service:
+
+- `SUPABASE_URL`: the project's URL from the Supabase Connect dialog.
+- `SUPABASE_SERVICE_ROLE_KEY`: a Secret API key. Keep it server-side; never
+  commit it to GitHub or expose it in the Streamlit frontend.
+- `SUPABASE_STORAGE_BUCKET`: `ecg-waveforms`.
+
+Keep the existing `DATABASE_URL` unchanged. New device uploads and patient
+waveform uploads use the private bucket, while the existing authenticated
+`GET /recordings/{recording_id}/waveform` endpoint downloads the file for the
+dashboard. Old recordings whose local Render files have already disappeared
+must be uploaded again; the storage change cannot restore missing files.
 
 This is a software prototype, not a medical device. Synthetic simulator output
 must never be interpreted as a clinical measurement.
