@@ -66,7 +66,7 @@ def save_recording(
         f"{API_URL}/recordings",
         json=payload,
         headers=_headers(token),
-        timeout=TIMEOUT_SECONDS,
+        timeout=(10, TIMEOUT_SECONDS * 3),
     )
     response.raise_for_status()
     return response.json()
