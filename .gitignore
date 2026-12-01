@@ -27,3 +27,5 @@ patient_data/
 
 # VS Code settings
 .vscode/
+# Local ESP32 firmware credentials
+esp32_firmware/config.h
