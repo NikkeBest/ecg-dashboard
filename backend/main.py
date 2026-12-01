@@ -22,7 +22,7 @@ from pathlib import Path
 from uuid import uuid4
 import hashlib
 import secrets
-from fastapi.responses import FileResponse
+
 
 app = FastAPI(
     title="ECG Monitoring System",
@@ -418,10 +418,47 @@ def get_recording_share_status(
 
 
 
-# Server-side storage for normalized ECG waveform arrays.
-WAVEFORM_DIR = Path(__file__).resolve().parent / "ecg_waveforms"
-WAVEFORM_DIR.mkdir(parents=True, exist_ok=True)
+# Persistent private storage for normalized ECG waveform arrays.
 MAX_WAVEFORM_BYTES = 50 * 1024 * 1024
+
+
+def _storage_config():
+    import os
+    project_url = os.getenv("SUPABASE_URL", "").rstrip("/")
+    service_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
+    bucket = os.getenv("SUPABASE_STORAGE_BUCKET", "ecg-waveforms")
+    if not project_url or not service_key:
+        raise HTTPException(status_code=503, detail="Supabase Storage is not configured on the backend.")
+    return project_url, service_key, bucket
+
+
+def _storage_request(method: str, object_path: str, data: bytes | None = None):
+    import urllib.request
+    from urllib.parse import quote
+    project_url, service_key, bucket = _storage_config()
+    encoded_path = quote(object_path.lstrip("/"), safe="/")
+    url = f"{project_url}/storage/v1/object/{quote(bucket, safe='')}/{encoded_path}"
+    headers = {
+        "Authorization": f"Bearer {service_key}",
+        "apikey": service_key,
+    }
+    if data is not None:
+        headers["Content-Type"] = "application/octet-stream"
+        headers["x-upsert"] = "true"
+    request = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return response.read()
+    except Exception as exc:
+        from urllib.error import HTTPError
+        if isinstance(exc, HTTPError):
+            detail = exc.read().decode("utf-8", errors="replace")[:500]
+            raise HTTPException(status_code=502, detail=f"Supabase Storage request failed ({exc.code}): {detail}")
+        raise HTTPException(status_code=502, detail="Could not connect to Supabase Storage.")
+
+
+def _is_storage_object(path: str | None) -> bool:
+    return bool(path and path.startswith("recordings/"))
 
 
 @app.put("/recordings/{recording_id}/waveform", response_model=WaveformMetadataResponse)
@@ -439,14 +476,9 @@ async def upload_recording_waveform(
     ).first()
     if recording is None:
         raise HTTPException(status_code=404, detail="Recording not found.")
-    if waveform_file.content_type not in {"application/octet-stream", "application/x-npz", "application/zip"}:
-        # Browser/client MIME values vary; the file is still validated as a NumPy archive below.
-        pass
     raw = await waveform_file.read(MAX_WAVEFORM_BYTES + 1)
     if not raw or len(raw) > MAX_WAVEFORM_BYTES:
         raise HTTPException(status_code=413, detail="Waveform file is empty or exceeds the 50 MB limit.")
-    target = WAVEFORM_DIR / f"recording_{recording_id}_{uuid4().hex}.npz"
-    temp = target.with_suffix(".tmp")
     try:
         import io
         import numpy as np
@@ -459,22 +491,21 @@ async def upload_recording_waveform(
             raise ValueError("Waveform dimensions or sampling rate are invalid.")
         if not np.isfinite(signal).all():
             raise ValueError("Waveform contains non-finite samples.")
-        # Re-serialize a validated archive to avoid persisting arbitrary uploaded ZIP content.
-        with open(temp, "wb") as handle:
-            np.savez_compressed(handle, signal=signal, sampling_rate=np.array([fs], dtype=np.int32))
-        temp.replace(target)
+        output = io.BytesIO()
+        np.savez_compressed(output, signal=signal, sampling_rate=np.array([fs], dtype=np.int32))
     except Exception as exc:
-        if temp.exists():
-            temp.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail=f"Invalid ECG waveform upload: {exc}")
-    old_path = Path(recording.waveform_path) if recording.waveform_path else None
-    recording.waveform_path = str(target)
+    object_path = f"recordings/{recording_id}/{uuid4().hex}.npz"
+    _storage_request("POST", object_path, output.getvalue())
+    recording.waveform_path = object_path
     recording.lead_name = (lead_name or "Lead 0")[:100]
     recording.sample_count = int(signal.size)
     recording.sampling_rate = fs
-    db.commit()
-    if old_path and old_path.exists() and WAVEFORM_DIR in old_path.parents:
-        old_path.unlink(missing_ok=True)
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise HTTPException(status_code=500, detail="Waveform was uploaded but recording metadata could not be saved.")
     return {
         "recording_id": recording.id,
         "lead_name": recording.lead_name,
@@ -490,15 +521,17 @@ def get_recording_waveform(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    from fastapi.responses import Response
     recording = db.query(Recording).filter(Recording.id == recording_id).first()
     if recording is None or not can_access_recording(current_user, recording, db):
         raise HTTPException(status_code=404, detail="Recording not found.")
     if not recording.waveform_path:
         raise HTTPException(status_code=404, detail="No waveform has been stored for this recording.")
-    path = Path(recording.waveform_path).resolve()
-    if WAVEFORM_DIR.resolve() not in path.parents or not path.is_file():
-        raise HTTPException(status_code=404, detail="Stored waveform file is unavailable.")
-    return FileResponse(path, media_type="application/octet-stream", filename=f"recording_{recording_id}.npz")
+    if _is_storage_object(recording.waveform_path):
+        content = _storage_request("GET", recording.waveform_path)
+        return Response(content=content, media_type="application/octet-stream",
+                        headers={"Content-Disposition": f'attachment; filename="recording_{recording_id}.npz"'})
+    raise HTTPException(status_code=404, detail="This recording uses an old local waveform path that is no longer available. Please upload it again.")
 
 
 @app.get("/recordings/{recording_id}/waveform/metadata", response_model=WaveformMetadataResponse)
@@ -515,7 +548,7 @@ def get_recording_waveform_metadata(
         "lead_name": recording.lead_name,
         "sampling_rate": recording.sampling_rate,
         "sample_count": recording.sample_count or 0,
-        "has_waveform": bool(recording.waveform_path and Path(recording.waveform_path).is_file()),
+        "has_waveform": _is_storage_object(recording.waveform_path),
     }
 
 
@@ -643,7 +676,7 @@ def list_recordings(
             "sampling_rate": row.sampling_rate,
             "started_at": row.started_at,
             "created_at": row.created_at,
-            "has_waveform": bool(row.waveform_path and Path(row.waveform_path).is_file()),
+            "has_waveform": _is_storage_object(row.waveform_path),
             "lead_name": row.lead_name,
             "sample_count": row.sample_count,
         }
@@ -929,31 +962,28 @@ def ingest_device_recording(
         sampling_rate=payload.sampling_rate,
         started_at=payload.started_at or datetime.now(timezone.utc),
     )
-    target = None
-    temp = None
+    import io
+    output = io.BytesIO()
+    np.savez_compressed(
+        output,
+        signal=signal,
+        sampling_rate=np.array([payload.sampling_rate], dtype=np.int32),
+    )
     try:
         db.add(recording)
         db.flush()
-        target = WAVEFORM_DIR / f"recording_{recording.id}_{uuid4().hex}.npz"
-        temp = target.with_suffix(".tmp")
-        with open(temp, "wb") as handle:
-            np.savez_compressed(
-                handle,
-                signal=signal,
-                sampling_rate=np.array([payload.sampling_rate], dtype=np.int32),
-            )
-        temp.replace(target)
-        recording.waveform_path = str(target)
+        object_path = f"recordings/{recording.id}/{uuid4().hex}.npz"
+        _storage_request("POST", object_path, output.getvalue())
+        recording.waveform_path = object_path
         recording.lead_name = payload.lead_name
         recording.sample_count = int(signal.size)
         db.commit()
         db.refresh(recording)
+    except HTTPException:
+        db.rollback()
+        raise
     except Exception:
         db.rollback()
-        if temp and temp.exists():
-            temp.unlink(missing_ok=True)
-        if target and target.exists():
-            target.unlink(missing_ok=True)
         raise HTTPException(status_code=500, detail="The ECG recording could not be saved.")
 
     return {
