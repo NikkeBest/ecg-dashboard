@@ -102,6 +102,18 @@ def get_recording_predictions(token: str, recording_id: int) -> list[dict]:
     return response.json()
 
 
+def save_recording_predictions(token: str, recording_id: int, predictions: list[dict]) -> list[dict]:
+    """Persist CNN predictions generated for an existing saved waveform."""
+    response = requests.post(
+        f"{API_URL}/recordings/{int(recording_id)}/predictions",
+        json=predictions,
+        headers=_headers(token),
+        timeout=TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
 def get_assigned_patients(token: str) -> list[dict]:
     response = requests.get(
         f"{API_URL}/doctor/patients",
