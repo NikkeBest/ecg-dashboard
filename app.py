@@ -22,7 +22,7 @@ from groq_analysis import ask_groq, groq_available
 from api_client import (
     register_user, login_user, save_recording, get_recordings,
     get_assigned_patients,
-    get_recording_predictions, share_recording, revoke_recording_share, get_recording_share_status,
+    get_recording_predictions, save_recording_predictions, share_recording, revoke_recording_share, get_recording_share_status,
     upload_recording_waveform, get_recording_waveform, get_recording_notes, create_recording_note,
     save_ai_analysis, get_ai_analyses, get_chat_messages, send_chat_message,
 )
@@ -1016,6 +1016,85 @@ def main() -> None:
                         st.error(f"Could not read the saved ECG waveform: {exc}")
                 else:
                     st.info("This recording has no waveform stored. Only its metadata is available.")
+
+                st.subheader("CNN heartbeat prediction")
+                try:
+                    saved_predictions = get_recording_predictions(patient_token, selected_waveform_id)
+                    if saved_predictions:
+                        prediction_frame = pd.DataFrame(saved_predictions)
+                        st.success(f"{len(saved_predictions)} beat predictions are saved for this recording.")
+                        st.dataframe(prediction_frame, width="stretch", hide_index=True)
+                        if "heartbeat_class" in prediction_frame.columns:
+                            class_counts = prediction_frame["heartbeat_class"].value_counts().reindex(
+                                ["N", "S", "V", "F", "Q"], fill_value=0
+                            )
+                            st.plotly_chart(
+                                px.bar(
+                                    pd.DataFrame({"Class": class_counts.index, "Beats": class_counts.values}),
+                                    x="Class", y="Beats", color="Class",
+                                ),
+                                width="stretch",
+                                key=f"saved_cnn_class_chart_{selected_waveform_id}",
+                            )
+                    elif selected_waveform_record.get("has_waveform"):
+                        st.info("No CNN predictions have been saved for this recording yet.")
+                        if st.button(
+                            "Run CNN prediction on this saved ECG",
+                            type="primary",
+                            key=f"run_saved_cnn_{selected_waveform_id}",
+                        ):
+                            try:
+                                import io
+                                with st.spinner("Running heartbeat detection and CNN classification…"):
+                                    waveform_bytes = get_recording_waveform(patient_token, selected_waveform_id)
+                                    with np.load(io.BytesIO(waveform_bytes), allow_pickle=False) as archive:
+                                        device_signal = np.asarray(archive["signal"], dtype=np.float64).reshape(-1)
+                                        device_fs = int(np.asarray(archive["sampling_rate"]).reshape(-1)[0])
+                                    if device_fs <= 0:
+                                        raise ValueError("The saved waveform has an invalid sampling rate.")
+                                    if not math.isclose(device_fs, TRAINING_FS, rel_tol=0, abs_tol=1e-6):
+                                        ratio = Fraction(TRAINING_FS / device_fs).limit_denominator(10000)
+                                        device_signal = resample_poly(device_signal, ratio.numerator, ratio.denominator)
+                                    device_signal = np.nan_to_num(device_signal, nan=0.0, posinf=0.0, neginf=0.0)
+                                    peaks, detector_name, detector_diagnostic = detect_r_peaks(device_signal, TRAINING_FS)
+                                    beat_batch, valid_peaks, _, excluded = extract_beat_windows(device_signal, peaks)
+                                    if len(beat_batch) == 0:
+                                        raise ValueError("No complete 187-sample heartbeat windows were found.")
+                                    cnn_model = load_model(str(MODEL_PATH))
+                                    output = cnn_model.output_shape
+                                    if isinstance(output, list):
+                                        output = output[0] if len(output) == 1 else None
+                                    if not output or output[-1] != 5:
+                                        raise ValueError(f"Expected a five-class CNN model; got output shape {output}.")
+                                    probabilities = np.asarray(cnn_model.predict(beat_batch, verbose=0))
+                                    if probabilities.shape != (len(beat_batch), 5) or not np.isfinite(probabilities).all():
+                                        raise ValueError("The CNN returned invalid prediction values.")
+                                    predicted_classes = probabilities.argmax(axis=1)
+                                    prediction_payload = [
+                                        {
+                                            "heartbeat_class": CLASS_NAMES[int(class_id)],
+                                            "confidence": float(probabilities[index].max()),
+                                            "heartbeat_time": float(valid_peaks[index] / TRAINING_FS),
+                                        }
+                                        for index, class_id in enumerate(predicted_classes)
+                                    ]
+                                    save_recording_predictions(patient_token, selected_waveform_id, prediction_payload)
+                                st.success(
+                                    f"CNN classification completed: {len(prediction_payload)} beats classified. "
+                                    f"Detector: {detector_name}. Incomplete windows excluded: {excluded}."
+                                )
+                                if detector_name != "WFDB XQRS":
+                                    st.warning(f"{detector_diagnostic} Results from the fallback detector require extra review.")
+                                st.rerun()
+                            except Exception as exc:
+                                detail = getattr(getattr(exc, "response", None), "text", "") or str(exc)
+                                st.error(f"CNN prediction failed: {detail}")
+                    else:
+                        st.info("Save a waveform before running CNN prediction.")
+                except requests.RequestException as exc:
+                    detail = getattr(getattr(exc, "response", None), "text", "") or str(exc)
+                    st.error(f"Could not load CNN predictions: {detail}")
+
                 st.subheader("Share an ECG recording with your assigned doctor")
                 share_choices = {
                     f"Recording #{r['id']} — {r.get('file_name') or 'ECG record'}": r['id']
