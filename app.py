@@ -1434,35 +1434,68 @@ def main() -> None:
         st.divider()
         st.subheader("Save ECG analysis to patient history")
         st.caption(
-            "This saves recording metadata and beat-level CNN predictions to PostgreSQL. "
-            "The original raw ECG waveform file is not uploaded by this operation."
+            "This saves the recording details, beat-level CNN predictions, and original ECG waveform. "
+            "If the server times out after saving the database record, the dashboard will check your "
+            "history before reporting a failure."
         )
         if st.button("Save this analysis to my history", type="primary", key="save_ecg_analysis"):
+            token = st.session_state.get("auth_token", "")
             try:
-                with st.spinner("Saving ECG results to the database…"):
-                    saved = save_recording(
-                        token=st.session_state.get("auth_token", ""),
-                        file_name=analysis_to_save["file_name"],
-                        sampling_rate=analysis_to_save["sampling_rate"],
-                        predictions=analysis_to_save["predictions"],
-                    )
-                    recording_id = int(saved.get("id"))
+                with st.spinner("Saving ECG results and waveform…"):
+                    try:
+                        saved = save_recording(
+                            token=token,
+                            file_name=analysis_to_save["file_name"],
+                            sampling_rate=analysis_to_save["sampling_rate"],
+                            predictions=analysis_to_save["predictions"],
+                        )
+                        recording_id = int(saved.get("id"))
+                    except requests.exceptions.ReadTimeout:
+                        # The API may commit the database transaction but time out
+                        # before its response reaches Streamlit. Recover the record
+                        # instead of creating a duplicate on the next click.
+                        existing = get_recordings(token)
+                        matches = [
+                            item for item in existing
+                            if item.get("file_name") == analysis_to_save["file_name"]
+                            and int(item.get("sampling_rate") or 0) == int(analysis_to_save["sampling_rate"])
+                        ]
+                        if not matches:
+                            raise
+                        recovered = max(
+                            matches,
+                            key=lambda item: str(item.get("created_at") or ""),
+                        )
+                        recording_id = int(recovered["id"])
+
+                    # Always upload the waveform, including after recovering a
+                    # database record from a timed-out create request.
                     waveform_result = upload_recording_waveform(
-                        token=st.session_state.get("auth_token", ""),
+                        token=token,
                         recording_id=recording_id,
                         signal=analysis_to_save["waveform"],
                         sampling_rate=analysis_to_save["sampling_rate"],
                         lead_name=analysis_to_save.get("lead_name", "Lead 0"),
                     )
-                st.session_state["last_saved_recording_id"] = recording_id
+
+                    st.session_state["last_saved_recording_id"] = recording_id
+                    st.session_state["recording_history"] = get_recordings(token)
+
                 st.success(
                     f"ECG analysis and waveform saved successfully. Recording ID: {recording_id}"
                 )
             except requests.RequestException as exc:
                 detail = getattr(getattr(exc, "response", None), "text", "") or str(exc)
-                st.error(f"Could not save ECG analysis: {detail}")
+                if isinstance(exc, requests.exceptions.ReadTimeout):
+                    st.error(
+                        "The server timed out before confirming the save. "
+                        "Your recording may already exist, so refresh recording history before trying again. "
+                        f"Details: {detail}"
+                    )
+                else:
+                    st.error(f"Could not save ECG analysis or waveform: {detail}")
             except Exception as exc:
-                st.error(f"Could not save ECG analysis: {exc}")
+                st.error(f"Could not save ECG analysis or waveform: {exc}")
 
     # Recording history is available to patients and doctors, subject to backend access rules.
     st.divider()
