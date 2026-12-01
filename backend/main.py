@@ -13,7 +13,7 @@ from models import User, Recording, Prediction, DoctorPatient, RecordingShare, C
 from schemas import (
     UserRegister, UserLogin, UserResponse, TokenResponse,
     ApprovalDecision, AssignmentCreate, RecordingCreate, RecordingResponse,
-    RecordingDetailResponse, PredictionResponse, RecordingShareResponse,
+    RecordingDetailResponse, PredictionCreate, PredictionResponse, RecordingShareResponse,
     ClinicalNoteCreate, ClinicalNoteResponse, WaveformMetadataResponse, AIAnalysisCreate, AIAnalysisResponse,
     ChatMessageCreate, ChatMessageResponse, DeviceECGIngest,
 )
@@ -720,6 +720,44 @@ def list_predictions(
     return db.query(Prediction).filter(
         Prediction.recording_id == recording_id
     ).order_by(Prediction.heartbeat_time.asc(), Prediction.id.asc()).all()
+
+
+@app.post("/recordings/{recording_id}/predictions", response_model=List[PredictionResponse], status_code=201)
+def save_recording_predictions(
+    recording_id: int,
+    predictions: List[PredictionCreate],
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Save CNN predictions generated from an already stored waveform."""
+    recording = db.query(Recording).filter(Recording.id == recording_id).first()
+    if recording is None or not can_access_recording(current_user, recording, db):
+        raise HTTPException(status_code=404, detail="Recording not found.")
+    if current_user.role != "patient":
+        raise HTTPException(status_code=403, detail="Only the patient can save CNN predictions.")
+    if not predictions:
+        raise HTTPException(status_code=400, detail="At least one beat prediction is required.")
+    existing = db.query(Prediction).filter(Prediction.recording_id == recording_id).first()
+    if existing is not None:
+        raise HTTPException(status_code=409, detail="CNN predictions already exist for this recording.")
+    rows = [
+        Prediction(
+            recording_id=recording_id,
+            heartbeat_class=item.heartbeat_class,
+            confidence=item.confidence,
+            heartbeat_time=item.heartbeat_time,
+        )
+        for item in predictions
+    ]
+    try:
+        db.add_all(rows)
+        db.commit()
+        for row in rows:
+            db.refresh(row)
+    except Exception:
+        db.rollback()
+        raise HTTPException(status_code=500, detail="Could not save CNN predictions.")
+    return rows
 
 
 # Role-scoped AI report history. Reports are decision-support text, not diagnoses.
