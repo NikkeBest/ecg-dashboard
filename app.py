@@ -968,6 +968,54 @@ def main() -> None:
                     unsafe_allow_html=True,
                 )
                 st.markdown(history_html, unsafe_allow_html=True)
+                # Show saved device/upload waveforms here, before the analysis workspace.
+                waveform_options = {
+                    f"Recording #{item.get('id')} — {item.get('file_name') or 'ECG recording'}": item
+                    for item in patient_history
+                }
+                st.subheader("Saved ECG waveform viewer")
+                selected_waveform_label = st.selectbox(
+                    "Choose a saved recording to view its ECG waveform",
+                    list(waveform_options),
+                    key="patient_saved_waveform_recording",
+                )
+                selected_waveform_record = waveform_options[selected_waveform_label]
+                selected_waveform_id = int(selected_waveform_record["id"])
+
+                if selected_waveform_record.get("has_waveform"):
+                    try:
+                        import io
+
+                        waveform_bytes = get_recording_waveform(patient_token, selected_waveform_id)
+                        with np.load(io.BytesIO(waveform_bytes), allow_pickle=False) as archive:
+                            saved_waveform = np.asarray(archive["signal"], dtype=np.float32).reshape(-1)
+                            saved_waveform_fs = int(np.asarray(archive["sampling_rate"]).reshape(-1)[0])
+
+                        if saved_waveform_fs <= 0 or saved_waveform.size == 0:
+                            st.warning("The saved waveform is empty or has an invalid sampling rate.")
+                        else:
+                            max_points = min(saved_waveform.size, saved_waveform_fs * 30)
+                            waveform_frame = pd.DataFrame({
+                                "Time (s)": np.arange(max_points) / saved_waveform_fs,
+                                "Amplitude": saved_waveform[:max_points],
+                            })
+                            st.caption(
+                                f"{selected_waveform_record.get('lead_name') or 'ECG lead'} · "
+                                f"{saved_waveform_fs} Hz · {saved_waveform.size:,} samples · "
+                                f"showing first {max_points / saved_waveform_fs:.1f} seconds"
+                            )
+                            st.plotly_chart(
+                                px.line(waveform_frame, x="Time (s)", y="Amplitude"),
+                                width="stretch",
+                                key=f"patient_saved_waveform_plot_{selected_waveform_id}",
+                            )
+                    except requests.RequestException as exc:
+                        detail = getattr(getattr(exc, "response", None), "text", "") or str(exc)
+                        st.error(f"Could not load the saved ECG waveform: {detail}")
+                    except Exception as exc:
+                        st.error(f"Could not read the saved ECG waveform: {exc}")
+                else:
+                    st.info("This recording has no waveform stored. Only its metadata is available.")
                 st.subheader("Share an ECG recording with your assigned doctor")
                 share_choices = {
                     f"Recording #{r['id']} — {r.get('file_name') or 'ECG record'}": r['id']
@@ -1377,59 +1425,6 @@ def main() -> None:
             )
             st.markdown(history_html, unsafe_allow_html=True)
 
-            # Load and display the original waveform for any saved recording.
-            waveform_options = {
-                f"Recording #{item.get('id')} — {item.get('file_name') or 'ECG recording'}": item
-                for item in history
-            }
-            st.subheader("Saved ECG waveform viewer")
-            selected_waveform_label = st.selectbox(
-                "Choose a saved recording to view its ECG waveform",
-                list(waveform_options),
-                key="saved_waveform_recording",
-            )
-            selected_waveform_record = waveform_options[selected_waveform_label]
-            selected_waveform_id = int(selected_waveform_record["id"])
-
-            if selected_waveform_record.get("has_waveform"):
-                try:
-                    import io
-
-                    waveform_bytes = get_recording_waveform(
-                        st.session_state.get("auth_token", ""),
-                        selected_waveform_id,
-                    )
-                    with np.load(io.BytesIO(waveform_bytes), allow_pickle=False) as archive:
-                        saved_waveform = np.asarray(archive["signal"], dtype=np.float32).reshape(-1)
-                        saved_waveform_fs = int(
-                            np.asarray(archive["sampling_rate"]).reshape(-1)[0]
-                        )
-
-                    if saved_waveform_fs <= 0 or saved_waveform.size == 0:
-                        st.warning("The saved waveform is empty or has an invalid sampling rate.")
-                    else:
-                        max_points = min(saved_waveform.size, saved_waveform_fs * 30)
-                        waveform_frame = pd.DataFrame({
-                            "Time (s)": np.arange(max_points) / saved_waveform_fs,
-                            "Amplitude": saved_waveform[:max_points],
-                        })
-                        st.caption(
-                            f"{selected_waveform_record.get('lead_name') or 'ECG lead'} · "
-                            f"{saved_waveform_fs} Hz · {saved_waveform.size:,} samples · "
-                            f"showing first {max_points / saved_waveform_fs:.1f} seconds"
-                        )
-                        st.plotly_chart(
-                            px.line(waveform_frame, x="Time (s)", y="Amplitude"),
-                            width="stretch",
-                            key=f"saved_waveform_plot_{selected_waveform_id}",
-                        )
-                except requests.RequestException as exc:
-                    detail = getattr(getattr(exc, "response", None), "text", "") or str(exc)
-                    st.error(f"Could not load the saved ECG waveform: {detail}")
-                except Exception as exc:
-                    st.error(f"Could not read the saved ECG waveform: {exc}")
-            else:
-                st.info("This recording has no waveform stored. Only its metadata is available.")
         else:
             st.info("No saved ECG recordings were found for this account.")
 
